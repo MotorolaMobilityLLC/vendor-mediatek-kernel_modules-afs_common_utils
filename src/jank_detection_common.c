@@ -65,8 +65,10 @@ static int is_dx4_plus = 0;
 
 // static int run_small_core = 0;
 static int dx4_plus_only = 0;
+static int target_app_only = 1;
 // module_param(run_small_core, int, 0644);
 module_param(dx4_plus_only, int, 0644);
+module_param(target_app_only, int, 0644);
 
 static DECLARE_WAIT_QUEUE_HEAD(pool_wq);
 
@@ -247,12 +249,12 @@ void enable_ux_jank_detection(bool enable, const char *info, int tgid, int pid) 
   }
 
   pr_info("[SH] Info: %s\n", info);
-  if (strcmp(info, "com.sina.weibo") != 0 && strcmp(info, "droid.ugc.aweme") != 0) {
+  fpsgo_systrace_c(0, 0, tgid, "[JD] TGID");
+  if (strcmp(info, "com.sina.weibo") != 0 && strcmp(info, "droid.ugc.aweme") != 0 && target_app_only == 1) {
     return;
   }
 
   pr_info("[CCC] enable_ux_jank_detection, enable:%d, tgid:%d",enable, tgid);
-  fpsgo_systrace_c(0, 0, tgid, "[JD] TGID");
 
   if(!features){
     if (ux_info) {
@@ -570,7 +572,7 @@ static int __init jank_detection_init(void) {
   timer.function = timer_callback;
   timer_forcepull.function = timer_forcepull_callback;
   kt = ktime_set(0, 2000*1000);
-  kt_forcepull = ktime_set(0, 7500*1000);
+  kt_forcepull = ktime_set(0, 7000*1000);
   for_each_kernel_tracepoint(find_sys_enter_tracepoint, NULL);
   for_each_kernel_tracepoint(find_process_exit_tracepoint, NULL);
   is_dx4_plus = getSegCode();
