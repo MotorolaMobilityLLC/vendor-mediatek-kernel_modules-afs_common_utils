@@ -30,7 +30,7 @@
 extern int (*register_jank_ux_callback_fp)(ux_heavy_fp cb);
 extern int (*unregister_jank_ux_callback_fp)(ux_heavy_fp cb);
 extern void (*enable_ux_jank_detection_fp)(bool enable, const char *info, int tgid, int pid);
-extern void (*sbe_frame_hint_fp)(int frame_start, int perf_index, int capacity_area, int buffer_count);
+extern void (*sbe_frame_hint_fp)(int frame_start, int perf_index, int capacity_area, int buffer_count, unsigned long long frame_id);
 extern int (*fpsgo2jank_detection_register_callback_fp)(heavy_fp cb);
 extern int (*fpsgo2jank_detection_unregister_callback_fp)(heavy_fp cb);
 extern void fbt_set_per_task_cap(int pid, unsigned int min_blc, unsigned int max_blc, unsigned int max_util);
@@ -51,6 +51,7 @@ static int ux_capacity_area = 0;
 static int ux_buffer_count = 0;
 static int detect_tgid = -1;
 static int detect_pid = -1;
+static unsigned long long ux_frame_id = 0;
 static ktime_t frame_start_time;
 static ktime_t frame_end_time;
 static int frame_length = 0;
@@ -88,7 +89,7 @@ void (*collect_time_init_fp)(void);
 EXPORT_SYMBOL(collect_time_init_fp);
 void (*update_tree_fp)(int capacity_area, int frame_length);
 EXPORT_SYMBOL(update_tree_fp);
-void (*predict_tree_fp)(int pref_index, int buffer_count);
+void (*predict_tree_fp)(int pref_index, int buffer_count, unsigned long long frame_id);
 EXPORT_SYMBOL(predict_tree_fp);
 void (*init_tree_fp)(int detect_pid);
 EXPORT_SYMBOL(init_tree_fp);
@@ -160,13 +161,13 @@ static unsigned int getSegCode(void) {
   return (devinfo.data[3] >> 2) & 0x05;
 }
 
-void receive_jank_ux_detection(int jank, int tgid) {
+void receive_jank_ux_detection(int jank, int tgid, unsigned long long frame_id) {
   //pr_info("[CCC] receive_jank_ux_detection:%d, %d, %d", jank, tgid, detect_pid);
   fpsgo_systrace_c(0, 0, boost_signal, "[JD] receive_jank");
   boost_signal = ~boost_signal;
   for (int i = 0; i < MAX_CALLBACKS; i++) {
     if (jank_ux_callbacks[i] != NULL) {
-      jank_ux_callbacks[i](jank, tgid, detect_pid);
+      jank_ux_callbacks[i](jank, tgid, detect_pid, frame_id);
     }
   }
 }
@@ -368,7 +369,7 @@ static int predict_thread(void *data) {
   // }
   while(!kthread_should_stop()) {
     wait_for_completion(&info->work_done);
-    predict_tree_fp(ux_perf_index, ux_buffer_count);
+    predict_tree_fp(ux_perf_index, ux_buffer_count, ux_frame_id);
     reinit_completion(&info->work_done);
   }
   return 0;
@@ -450,7 +451,7 @@ static void jank_detection_disable(void) {
   unregister_syscall();
 }
 
-void sbe_frame_hint(int frame_start, int perf_index, int capacity_area, int buffer_count) {
+void sbe_frame_hint(int frame_start, int perf_index, int capacity_area, int buffer_count, unsigned long long frame_id) {
   if (detect_tgid == -1) {
     return;
   }
@@ -458,6 +459,7 @@ void sbe_frame_hint(int frame_start, int perf_index, int capacity_area, int buff
   if (frame_start) {
     ux_perf_index = perf_index;
     ux_buffer_count = buffer_count;
+    ux_frame_id = frame_id;
     frame_start_time = ktime_get();
     pr_info("[CCC] sbe_frame_hint/collect_time");
     fpsgo_systrace_c(0, 0, collect_signal, "[JD] sbe_frame_hint/collect_time");
