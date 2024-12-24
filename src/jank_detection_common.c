@@ -268,7 +268,6 @@ void enable_ux_jank_detection(bool enable, const char *info, int tgid, int pid) 
     if (detect_tgid != tgid) {
       if (detect_tgid != -1) {
         free_tree_fp();
-        wake_up(&pool_wq);
         detect_tgid = -1;
         detect_pid = -1;
       }
