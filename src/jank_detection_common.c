@@ -3,10 +3,10 @@
  * Copyright (c) 2022 MediaTek Inc.
  */
 
-#include <linux/tracepoint.h>
 #include "jank_detection_common.h"
 #include "jank_detection_common_core.h"
 #include "jank_detection_utils.h"
+#include <linux/tracepoint.h>
 #include <linux/kthread.h>
 #include <linux/completion.h>
 #include <linux/ktime.h>
@@ -14,6 +14,7 @@
 #include <linux/sched.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
+#include <linux/mutex.h>
 #include <linux/workqueue.h>
 #include <trace/events/sched.h>
 #include <linux/fs.h>
@@ -57,21 +58,24 @@ static ktime_t frame_end_time;
 static int frame_length = 0;
 static int collect_signal = 0;
 static int predict_signal = 0;
+static int forcepull_signal = 0;
 static int update_signal = 0;
 static int boost_signal = 0;
 static int start_frame_id = 0;
 static int end_frame_id = 0;
 static int pool_state = 0;
-static int is_dx4_plus = 0;
+static int is_target_device = 0;
+static int is_target_app = 0;
 
 // static int run_small_core = 0;
-static int dx4_plus_only = 0;
+static int target_device_only = 0;
 static int target_app_only = 1;
 // module_param(run_small_core, int, 0644);
-module_param(dx4_plus_only, int, 0644);
+module_param(target_device_only, int, 0644);
 module_param(target_app_only, int, 0644);
 
 static DECLARE_WAIT_QUEUE_HEAD(pool_wq);
+static DEFINE_MUTEX(pool_mutex);
 
 static struct hrtimer timer;
 static struct hrtimer timer_forcepull;
@@ -162,7 +166,6 @@ static unsigned int getSegCode(void) {
 }
 
 void receive_jank_ux_detection(int jank, int tgid, unsigned long long frame_id) {
-  //pr_info("[CCC] receive_jank_ux_detection:%d, %d, %d", jank, tgid, detect_pid);
   fpsgo_systrace_c(0, 0, boost_signal, "[JD] receive_jank");
   boost_signal = ~boost_signal;
   for (int i = 0; i < MAX_CALLBACKS; i++) {
@@ -245,17 +248,9 @@ EXPORT_SYMBOL(get_ux_info);
 static ssize_t jank_detection_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count);
 
 void enable_ux_jank_detection(bool enable, const char *info, int tgid, int pid) {
-  if (is_dx4_plus != 1 && dx4_plus_only == 1) {
+  if (is_target_device != 1 && target_device_only == 1) {
     return;
   }
-
-  pr_info("[SH] Info: %s\n", info);
-  fpsgo_systrace_c(0, 0, tgid, "[JD] TGID");
-  if (strcmp(info, "com.sina.weibo") != 0 && strcmp(info, "droid.ugc.aweme") != 0 && target_app_only == 1) {
-    return;
-  }
-
-  pr_info("[CCC] enable_ux_jank_detection, enable:%d, tgid:%d",enable, tgid);
 
   if(!features){
     if (ux_info) {
@@ -266,14 +261,30 @@ void enable_ux_jank_detection(bool enable, const char *info, int tgid, int pid) 
   }
   if (enable) {
     jank_detection_store(NULL, NULL, "0x12", 0);
+    fpsgo_systrace_c(0, 0, tgid, "[JD] TGID");
     if (detect_tgid != tgid) {
+      pr_info("[JD] change tgid from %d to %d\n", detect_tgid, tgid);
       if (detect_tgid != -1) {
+        mutex_lock(&pool_mutex);
         free_tree_fp();
+        mutex_unlock(&pool_mutex);
         detect_tgid = -1;
         detect_pid = -1;
       }
+
+      if (target_app_only == 1) {
+        is_target_app = 0;
+        if (strcmp(info, "com.sina.weibo") == 0) is_target_app = 1;
+        if (strcmp(info, "droid.ugc.aweme") == 0) is_target_app = 1;
+        if (is_target_app == 0) return;
+      }
+      pr_info("[JD] enable_ux_jank_detection, enable:%d, tgid:%d",enable, tgid);
+
       wait_event(pool_wq, pool_state == 0);
+      mutex_lock(&pool_mutex);
       init_tree_fp(tgid);
+      mutex_unlock(&pool_mutex);
+      if (pool_state == 0) return;
       detect_tgid = tgid;
       detect_pid = pid;
     }
@@ -324,12 +335,15 @@ static void find_process_exit_tracepoint(struct tracepoint *tp, void *priv) {
 
 void process_exit_callback(void *ignore, struct task_struct *task) {
   if (task->pid == detect_tgid) {
+    mutex_lock(&pool_mutex);
     free_tree_fp();
+    mutex_unlock(&pool_mutex);
     wake_up(&pool_wq);
     detect_tgid = -1;
     detect_pid = -1;
   }
 }
+
 static void register_process_exit(void) {
   int ret;
 
@@ -353,8 +367,10 @@ static int update_thread(void *data) {
   // }
   while(!kthread_should_stop()) {
     wait_for_completion(&info->work_done);
-    //pr_info("[CCC] thread update tree");
-    update_tree_fp(ux_capacity_area, frame_length);
+    if (mutex_trylock(&pool_mutex)) {
+      update_tree_fp(ux_capacity_area, frame_length);
+      mutex_unlock(&pool_mutex);
+    }
     reinit_completion(&info->work_done);
   }
   return 0;
@@ -369,11 +385,15 @@ static int predict_thread(void *data) {
   // }
   while(!kthread_should_stop()) {
     wait_for_completion(&info->work_done);
-    predict_tree_fp(ux_perf_index, ux_buffer_count, ux_frame_id);
+    if (mutex_trylock(&pool_mutex)) {
+      predict_tree_fp(ux_perf_index, ux_buffer_count, ux_frame_id);
+      mutex_unlock(&pool_mutex);
+    }
     reinit_completion(&info->work_done);
   }
   return 0;
 }
+
 static int forcepull_thread(void *data) {
   struct task_info *info = (struct task_info*)data;
   while(!kthread_should_stop()) {
@@ -393,7 +413,6 @@ void start_jank_detection_thread(void) {
   forcepull_task_info.task = kthread_run(forcepull_thread, &forcepull_task_info, "jank_detection_forcepull_tree_thread");
 }
 
-
 void stop_jank_detection_thread(void) {
   if (updata_task_info.task) {
     kthread_stop(updata_task_info.task);
@@ -401,23 +420,22 @@ void stop_jank_detection_thread(void) {
 }
 
 enum hrtimer_restart timer_callback(struct hrtimer *timer) {
-  // pr_info("[CCC] timer_callback");
-  // fpsgo_systrace_c(0, 0, predict_signal, "[JD] timer_callback");
+  fpsgo_systrace_c(0, 0, predict_signal, "[JD] timer_callback");
   predict_signal = ~predict_signal;
   complete(&predict_task_info.work_done);
   return HRTIMER_NORESTART;
 }
+
 enum hrtimer_restart timer_forcepull_callback(struct hrtimer *timer) {
-  //pr_info("[CCC] timer_callback");
   if (start_frame_id != end_frame_id){
+    fpsgo_systrace_c(0, 0, forcepull_signal, "[JD] timer_forcepull_callback");
+    forcepull_signal = ~forcepull_signal;
     complete(&forcepull_task_info.work_done);
   }
   return HRTIMER_NORESTART;
 }
 
-
 int register_jank_ux_callback(ux_heavy_fp cb) {
-  // pr_info("[CCC] register_jank_ux_callback");
   register_process_exit();
   for (int i = 0; i < MAX_CALLBACKS; i++) {
     if (jank_ux_callbacks[i] == NULL) {
@@ -461,7 +479,6 @@ void sbe_frame_hint(int frame_start, int perf_index, int capacity_area, int buff
     ux_buffer_count = buffer_count;
     ux_frame_id = frame_id;
     frame_start_time = ktime_get();
-    pr_info("[CCC] sbe_frame_hint/collect_time");
     fpsgo_systrace_c(0, 0, collect_signal, "[JD] sbe_frame_hint/collect_time");
     collect_signal = ~collect_signal;
     if (features & FEATURE_OFF) {
@@ -475,7 +492,6 @@ void sbe_frame_hint(int frame_start, int perf_index, int capacity_area, int buff
     ux_capacity_area = capacity_area *100 / 1024;
     frame_end_time = ktime_get();
     frame_length = (int)ktime_to_ns(ktime_sub(frame_end_time, frame_start_time))/1000;
-    pr_info("[CCC] sbe_frame_hint/update_task");
     fpsgo_systrace_c(0, 0, update_signal, "[JD] sbe_frame_hint/update_task");
     update_signal = ~update_signal;
     if (features & FEATURE_OFF) {
@@ -576,7 +592,7 @@ static int __init jank_detection_init(void) {
   kt_forcepull = ktime_set(0, 7000*1000);
   for_each_kernel_tracepoint(find_sys_enter_tracepoint, NULL);
   for_each_kernel_tracepoint(find_process_exit_tracepoint, NULL);
-  is_dx4_plus = getSegCode();
+  is_target_device = getSegCode();
 
   return error;
 }
