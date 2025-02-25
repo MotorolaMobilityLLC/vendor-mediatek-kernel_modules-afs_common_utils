@@ -1,4 +1,4 @@
-load("//build/bazel_mgk_rules:mgk_ko.bzl", "define_mgk_ko")
+load("//build/bazel_mgk_rules:mgk_ddk_ko.bzl", "define_mgk_ddk_ko")
 
 package(
     default_visibility = [
@@ -13,17 +13,15 @@ filegroup(
     ]),
 )
 
-define_mgk_ko(
+define_mgk_ddk_ko(
     name = "jank_detection_common_utils",
-    srcs = glob([
+    srcs = [
         "src/jank_detection_common.c",
         "src/jank_detection_utils.c",
         "include/jank_detection_common.h",
         "include/jank_detection_common_core.h",
         "include/jank_detection_utils.h",
-        "Kbuild",
-        "Makefile",
-    ]),
-    outs = ["jank_detection_common_utils.ko"],
+    ],
+    includes = ["include"],
+    out = "jank_detection_common_utils.ko",
 )
-
