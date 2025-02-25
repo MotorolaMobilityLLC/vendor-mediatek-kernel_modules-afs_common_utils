@@ -64,6 +64,7 @@ static int boost_signal = 0;
 static int start_frame_id = 0;
 static int end_frame_id = 0;
 static int pool_state = 0;
+static int thread_state = 0;
 static int is_target_device = 0;
 static int is_target_app = 0;
 
@@ -102,6 +103,8 @@ EXPORT_SYMBOL(free_tree_fp);
 void (*forcepull_fp)(void);
 EXPORT_SYMBOL(forcepull_fp);
 
+void start_jank_detection_thread(void);
+void stop_jank_detection_thread(void);
 
 static noinline int tracing_mark_write(const char *buf) {
   trace_printk(buf);
@@ -267,6 +270,7 @@ void enable_ux_jank_detection(bool enable, const char *info, int tgid, int pid) 
       if (detect_tgid != -1) {
         mutex_lock(&pool_mutex);
         free_tree_fp();
+        stop_jank_detection_thread();
         mutex_unlock(&pool_mutex);
         detect_tgid = -1;
         detect_pid = -1;
@@ -282,6 +286,7 @@ void enable_ux_jank_detection(bool enable, const char *info, int tgid, int pid) 
       wait_event(pool_wq, pool_state == 0);
       mutex_lock(&pool_mutex);
       init_tree_fp(tgid);
+      start_jank_detection_thread();
       mutex_unlock(&pool_mutex);
       if (pool_state == 0) return;
       detect_tgid = tgid;
@@ -336,6 +341,7 @@ void process_exit_callback(void *ignore, struct task_struct *task) {
   if (task->pid == detect_tgid) {
     mutex_lock(&pool_mutex);
     free_tree_fp();
+    stop_jank_detection_thread();
     mutex_unlock(&pool_mutex);
     wake_up(&pool_wq);
     detect_tgid = -1;
@@ -359,13 +365,23 @@ static void unregister_process_exit(void) {
 
 static int update_thread(void *data) {
   struct task_info *info = (struct task_info*)data;
+  long thread_timeout_ms = msecs_to_jiffies(60000);
+  long ret;
   // if (run_small_core == 1) {
   //   int update_pid = hd_task_pid_nr();
   //   fbt_set_affinity(update_pid, 2);
   //   fbt_set_per_task_cap(update_pid, 1, 1, 1024);
   // }
   while(!kthread_should_stop()) {
-    wait_for_completion(&info->work_done);
+    ret = wait_for_completion_interruptible_timeout(&info->work_done, thread_timeout_ms);
+    if (ret <= 0) {
+      if (kthread_should_stop()) {
+        reinit_completion(&info->work_done);
+        break;
+      }
+      continue;
+    }
+
     if (mutex_trylock(&pool_mutex)) {
       update_tree_fp(ux_capacity_area, frame_length);
       mutex_unlock(&pool_mutex);
@@ -377,13 +393,23 @@ static int update_thread(void *data) {
 
 static int predict_thread(void *data) {
   struct task_info *info = (struct task_info*)data;
+  long thread_timeout_ms = msecs_to_jiffies(60000);
+  long ret;
   // if (run_small_core == 1) {
   //   int predict_pid = hd_task_pid_nr();
   //   fbt_set_affinity(predict_pid, 2);
   //   fbt_set_per_task_cap(predict_pid, 1, 1, 1024);
   // }
   while(!kthread_should_stop()) {
-    wait_for_completion(&info->work_done);
+    ret = wait_for_completion_interruptible_timeout(&info->work_done, thread_timeout_ms);
+    if (ret <= 0) {
+      if (kthread_should_stop()) {
+        reinit_completion(&info->work_done);
+        break;
+      }
+      continue;
+    }
+
     if (mutex_trylock(&pool_mutex)) {
       predict_tree_fp(ux_perf_index, ux_buffer_count, ux_frame_id);
       mutex_unlock(&pool_mutex);
@@ -395,8 +421,18 @@ static int predict_thread(void *data) {
 
 static int forcepull_thread(void *data) {
   struct task_info *info = (struct task_info*)data;
+  long thread_timeout_ms = msecs_to_jiffies(60000);
+  long ret;
   while(!kthread_should_stop()) {
-    wait_for_completion(&info->work_done);
+    ret = wait_for_completion_interruptible_timeout(&info->work_done, thread_timeout_ms);
+    if (ret <= 0) {
+      if (kthread_should_stop()) {
+        reinit_completion(&info->work_done);
+        break;
+      }
+      continue;
+    }
+
     forcepull_fp();
     reinit_completion(&info->work_done);
   }
@@ -404,17 +440,27 @@ static int forcepull_thread(void *data) {
 }
 
 void start_jank_detection_thread(void) {
-  init_completion(&updata_task_info.work_done);
-  init_completion(&predict_task_info.work_done);
-  init_completion(&forcepull_task_info.work_done);
-  updata_task_info.task = kthread_run(update_thread, &updata_task_info, "jank_detection_update_tree_thread");
-  predict_task_info.task = kthread_run(predict_thread, &predict_task_info, "jank_detection_predict_tree_thread");
-  forcepull_task_info.task = kthread_run(forcepull_thread, &forcepull_task_info, "jank_detection_forcepull_tree_thread");
+  if (thread_state == 0) {
+    pr_info("[JD] start_jank_detection_thread start\n");
+    init_completion(&updata_task_info.work_done);
+    init_completion(&predict_task_info.work_done);
+    init_completion(&forcepull_task_info.work_done);
+    updata_task_info.task = kthread_run(update_thread, &updata_task_info, "jank_detection_update_tree_thread");
+    predict_task_info.task = kthread_run(predict_thread, &predict_task_info, "jank_detection_predict_tree_thread");
+    forcepull_task_info.task = kthread_run(forcepull_thread, &forcepull_task_info, "jank_detection_forcepull_tree_thread");
+    thread_state = 1;
+    pr_info("[JD] start_jank_detection_thread finish\n");
+  }
 }
 
 void stop_jank_detection_thread(void) {
-  if (updata_task_info.task) {
-    kthread_stop(updata_task_info.task);
+  if (thread_state == 1) {
+    pr_info("[JD] stop_jank_detection_thread start\n");
+    if (updata_task_info.task) kthread_stop(updata_task_info.task);
+    if (predict_task_info.task) kthread_stop(predict_task_info.task);
+    if (forcepull_task_info.task) kthread_stop(forcepull_task_info.task);
+    thread_state = 0;
+    pr_info("[JD] stop_jank_detection_thread finish\n");
   }
 }
 
@@ -483,10 +529,12 @@ void sbe_frame_hint(int frame_start, int perf_index, int capacity_area, int buff
     if (features & FEATURE_OFF) {
       return;
     }
-    collect_time_init_fp();
     start_frame_id = ~start_frame_id;
-    hrtimer_start(&timer, kt, HRTIMER_MODE_REL);
-    hrtimer_start(&timer_forcepull, kt_forcepull, HRTIMER_MODE_REL);
+    if (thread_state == 1) {
+      collect_time_init_fp();
+      hrtimer_start(&timer, kt, HRTIMER_MODE_REL);
+      hrtimer_start(&timer_forcepull, kt_forcepull, HRTIMER_MODE_REL);
+    }
   } else {
     ux_capacity_area = capacity_area *100 / 1024;
     frame_end_time = ktime_get();
@@ -497,7 +545,9 @@ void sbe_frame_hint(int frame_start, int perf_index, int capacity_area, int buff
       return;
     }
     end_frame_id = start_frame_id;
-    complete(&updata_task_info.work_done);
+    if (thread_state == 1) {
+      complete(&updata_task_info.work_done);
+    }
   }
 }
 
@@ -581,8 +631,7 @@ static int __init jank_detection_init(void) {
 
   fpsgo2jank_detection_register_callback_fp = register_heavy_callback;
   fpsgo2jank_detection_unregister_callback_fp = unregister_heavy_callback;
-
-  start_jank_detection_thread();
+  
   hrtimer_init(&timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
   hrtimer_init(&timer_forcepull, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
   timer.function = timer_callback;
