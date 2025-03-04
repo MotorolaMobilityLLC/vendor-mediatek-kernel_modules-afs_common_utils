@@ -64,6 +64,7 @@ static int boost_signal = 0;
 static int start_frame_id = 0;
 static int end_frame_id = 0;
 static int pool_state = 0;
+static int thread_state = 0;
 static int is_target_device = 0;
 static int is_target_app = 0;
 
@@ -74,8 +75,8 @@ static int target_app_only = 1;
 module_param(target_device_only, int, 0644);
 module_param(target_app_only, int, 0644);
 
-static DECLARE_WAIT_QUEUE_HEAD(pool_wq);
 static DEFINE_MUTEX(pool_mutex);
+static DEFINE_MUTEX(thread_mutex);
 
 static struct hrtimer timer;
 static struct hrtimer timer_forcepull;
@@ -102,6 +103,20 @@ EXPORT_SYMBOL(free_tree_fp);
 void (*forcepull_fp)(void);
 EXPORT_SYMBOL(forcepull_fp);
 
+static struct workqueue_struct *process_exit_wq;
+void process_exit_worker(struct work_struct *work) {
+  if (pool_state == 1) {
+    mutex_lock(&pool_mutex);
+    free_tree_fp();
+    mutex_unlock(&pool_mutex);
+  }
+  detect_tgid = -1;
+  detect_pid = -1;
+}
+static DECLARE_WORK(process_exit_work, process_exit_worker);
+
+void start_jank_detection_thread(void);
+void stop_jank_detection_thread(void);
 
 static noinline int tracing_mark_write(const char *buf) {
   trace_printk(buf);
@@ -265,9 +280,12 @@ void enable_ux_jank_detection(bool enable, const char *info, int tgid, int pid) 
     if (detect_tgid != tgid) {
       pr_info("[JD] change tgid from %d to %d\n", detect_tgid, tgid);
       if (detect_tgid != -1) {
-        mutex_lock(&pool_mutex);
-        free_tree_fp();
-        mutex_unlock(&pool_mutex);
+        if (pool_state == 1) {
+          mutex_lock(&pool_mutex);
+          free_tree_fp();
+          stop_jank_detection_thread();
+          mutex_unlock(&pool_mutex);
+        }
         detect_tgid = -1;
         detect_pid = -1;
       }
@@ -280,11 +298,13 @@ void enable_ux_jank_detection(bool enable, const char *info, int tgid, int pid) 
       }
       pr_info("[JD] enable_ux_jank_detection, enable:%d, tgid:%d",enable, tgid);
 
-      wait_event(pool_wq, pool_state == 0);
-      mutex_lock(&pool_mutex);
-      init_tree_fp(tgid);
-      mutex_unlock(&pool_mutex);
-      if (pool_state == 0) return;
+      if (pool_state == 0) {
+        mutex_lock(&pool_mutex);
+        init_tree_fp(tgid);
+        start_jank_detection_thread();
+        mutex_unlock(&pool_mutex);
+      }
+      if (pool_state != 1) return;
       detect_tgid = tgid;
       detect_pid = pid;
     }
@@ -335,12 +355,7 @@ static void find_process_exit_tracepoint(struct tracepoint *tp, void *priv) {
 
 void process_exit_callback(void *ignore, struct task_struct *task) {
   if (task->pid == detect_tgid) {
-    mutex_lock(&pool_mutex);
-    free_tree_fp();
-    mutex_unlock(&pool_mutex);
-    wake_up(&pool_wq);
-    detect_tgid = -1;
-    detect_pid = -1;
+    queue_work(process_exit_wq, &process_exit_work);
   }
 }
 
@@ -360,13 +375,23 @@ static void unregister_process_exit(void) {
 
 static int update_thread(void *data) {
   struct task_info *info = (struct task_info*)data;
+  long thread_timeout_ms = msecs_to_jiffies(60000);
+  long ret;
   // if (run_small_core == 1) {
   //   int update_pid = hd_task_pid_nr();
   //   fbt_set_affinity(update_pid, 2);
   //   fbt_set_per_task_cap(update_pid, 1, 1, 1024);
   // }
   while(!kthread_should_stop()) {
-    wait_for_completion(&info->work_done);
+    ret = wait_for_completion_interruptible_timeout(&info->work_done, thread_timeout_ms);
+    if (ret <= 0) {
+      if (kthread_should_stop()) {
+        reinit_completion(&info->work_done);
+        break;
+      }
+      continue;
+    }
+
     if (mutex_trylock(&pool_mutex)) {
       update_tree_fp(ux_capacity_area, frame_length);
       mutex_unlock(&pool_mutex);
@@ -378,13 +403,23 @@ static int update_thread(void *data) {
 
 static int predict_thread(void *data) {
   struct task_info *info = (struct task_info*)data;
+  long thread_timeout_ms = msecs_to_jiffies(60000);
+  long ret;
   // if (run_small_core == 1) {
   //   int predict_pid = hd_task_pid_nr();
   //   fbt_set_affinity(predict_pid, 2);
   //   fbt_set_per_task_cap(predict_pid, 1, 1, 1024);
   // }
   while(!kthread_should_stop()) {
-    wait_for_completion(&info->work_done);
+    ret = wait_for_completion_interruptible_timeout(&info->work_done, thread_timeout_ms);
+    if (ret <= 0) {
+      if (kthread_should_stop()) {
+        reinit_completion(&info->work_done);
+        break;
+      }
+      continue;
+    }
+
     if (mutex_trylock(&pool_mutex)) {
       predict_tree_fp(ux_perf_index, ux_buffer_count, ux_frame_id);
       mutex_unlock(&pool_mutex);
@@ -396,8 +431,18 @@ static int predict_thread(void *data) {
 
 static int forcepull_thread(void *data) {
   struct task_info *info = (struct task_info*)data;
+  long thread_timeout_ms = msecs_to_jiffies(60000);
+  long ret;
   while(!kthread_should_stop()) {
-    wait_for_completion(&info->work_done);
+    ret = wait_for_completion_interruptible_timeout(&info->work_done, thread_timeout_ms);
+    if (ret <= 0) {
+      if (kthread_should_stop()) {
+        reinit_completion(&info->work_done);
+        break;
+      }
+      continue;
+    }
+
     forcepull_fp();
     reinit_completion(&info->work_done);
   }
@@ -405,24 +450,43 @@ static int forcepull_thread(void *data) {
 }
 
 void start_jank_detection_thread(void) {
-  init_completion(&updata_task_info.work_done);
-  init_completion(&predict_task_info.work_done);
-  init_completion(&forcepull_task_info.work_done);
-  updata_task_info.task = kthread_run(update_thread, &updata_task_info, "jank_detection_update_tree_thread");
-  predict_task_info.task = kthread_run(predict_thread, &predict_task_info, "jank_detection_predict_tree_thread");
-  forcepull_task_info.task = kthread_run(forcepull_thread, &forcepull_task_info, "jank_detection_forcepull_tree_thread");
+  if (thread_state == 0) {
+    mutex_lock(&thread_mutex);
+    thread_state = -1;
+    pr_info("[JD] start_jank_detection_thread start\n");
+    init_completion(&updata_task_info.work_done);
+    init_completion(&predict_task_info.work_done);
+    init_completion(&forcepull_task_info.work_done);
+    updata_task_info.task = kthread_run(update_thread, &updata_task_info, "jank_detection_update_tree_thread");
+    predict_task_info.task = kthread_run(predict_thread, &predict_task_info, "jank_detection_predict_tree_thread");
+    forcepull_task_info.task = kthread_run(forcepull_thread, &forcepull_task_info, "jank_detection_forcepull_tree_thread");
+    thread_state = 1;
+    mutex_unlock(&thread_mutex);
+    pr_info("[JD] start_jank_detection_thread finish\n");
+  }
 }
 
 void stop_jank_detection_thread(void) {
-  if (updata_task_info.task) {
-    kthread_stop(updata_task_info.task);
+  if (thread_state == 1) {
+    mutex_lock(&thread_mutex);
+    thread_state = -1;
+    pr_info("[JD] stop_jank_detection_thread start\n");
+    if (updata_task_info.task) kthread_stop(updata_task_info.task);
+    if (predict_task_info.task) kthread_stop(predict_task_info.task);
+    if (forcepull_task_info.task) kthread_stop(forcepull_task_info.task);
+    thread_state = 0;
+    mutex_unlock(&thread_mutex);
+    pr_info("[JD] stop_jank_detection_thread finish\n");
   }
 }
 
 enum hrtimer_restart timer_callback(struct hrtimer *timer) {
   fpsgo_systrace_c(0, 0, predict_signal, "[JD] timer_callback");
   predict_signal = ~predict_signal;
-  complete(&predict_task_info.work_done);
+  if (mutex_trylock(&thread_mutex)) {
+    if (thread_state == 1) complete(&predict_task_info.work_done);
+    mutex_unlock(&thread_mutex);
+  }
   return HRTIMER_NORESTART;
 }
 
@@ -430,7 +494,10 @@ enum hrtimer_restart timer_forcepull_callback(struct hrtimer *timer) {
   if (start_frame_id != end_frame_id){
     fpsgo_systrace_c(0, 0, forcepull_signal, "[JD] timer_forcepull_callback");
     forcepull_signal = ~forcepull_signal;
-    complete(&forcepull_task_info.work_done);
+    if (mutex_trylock(&thread_mutex)) {
+      if (thread_state == 1) complete(&forcepull_task_info.work_done);
+      mutex_unlock(&thread_mutex);
+    }
   }
   return HRTIMER_NORESTART;
 }
@@ -484,10 +551,15 @@ void sbe_frame_hint(int frame_start, int perf_index, int capacity_area, int buff
     if (features & FEATURE_OFF) {
       return;
     }
-    collect_time_init_fp();
     start_frame_id = ~start_frame_id;
-    hrtimer_start(&timer, kt, HRTIMER_MODE_REL);
-    hrtimer_start(&timer_forcepull, kt_forcepull, HRTIMER_MODE_REL);
+    if (mutex_trylock(&thread_mutex)) {
+      if (thread_state == 1) {
+        collect_time_init_fp();
+        hrtimer_start(&timer, kt, HRTIMER_MODE_REL);
+        hrtimer_start(&timer_forcepull, kt_forcepull, HRTIMER_MODE_REL);
+      }
+      mutex_unlock(&thread_mutex);
+    }
   } else {
     ux_capacity_area = capacity_area *100 / 1024;
     frame_end_time = ktime_get();
@@ -498,13 +570,16 @@ void sbe_frame_hint(int frame_start, int perf_index, int capacity_area, int buff
       return;
     }
     end_frame_id = start_frame_id;
-    complete(&updata_task_info.work_done);
+    if (mutex_trylock(&thread_mutex)) {
+      if (thread_state == 1) complete(&updata_task_info.work_done);
+      mutex_unlock(&thread_mutex);
+    }
   }
 }
 
 static ssize_t jank_detection_show(struct kobject *kobj,
                                     struct kobj_attribute *attr, char *buf) {
-  return sprintf(buf, "%d\n", features);
+  return snprintf(buf, 2048, "%d\n", features);
 }
 
 static ssize_t jank_detection_store(struct kobject *kobj,
@@ -582,8 +657,7 @@ static int __init jank_detection_init(void) {
 
   fpsgo2jank_detection_register_callback_fp = register_heavy_callback;
   fpsgo2jank_detection_unregister_callback_fp = unregister_heavy_callback;
-
-  start_jank_detection_thread();
+  
   hrtimer_init(&timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
   hrtimer_init(&timer_forcepull, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
   timer.function = timer_callback;
@@ -594,11 +668,15 @@ static int __init jank_detection_init(void) {
   for_each_kernel_tracepoint(find_process_exit_tracepoint, NULL);
   is_target_device = getSegCode();
 
+  process_exit_wq = create_singlethread_workqueue("process_exit_wq");
+  if (!process_exit_wq) return -ENOMEM;
+
   return error;
 }
 
 static void __exit jank_detection_exit(void) {
   kobject_put(jank_detection_kobject);
+  destroy_workqueue(process_exit_wq);
 }
 
 module_init(jank_detection_init);
