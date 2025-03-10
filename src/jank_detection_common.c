@@ -578,7 +578,7 @@ void sbe_frame_hint(int frame_start, int perf_index, int capacity_area, int buff
 
 static ssize_t jank_detection_show(struct kobject *kobj,
                                     struct kobj_attribute *attr, char *buf) {
-  return sprintf(buf, "%d\n", features);
+  return snprintf(buf, 2048, "%d\n", features);
 }
 
 static ssize_t jank_detection_store(struct kobject *kobj,
