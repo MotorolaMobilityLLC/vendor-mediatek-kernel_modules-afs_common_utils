@@ -1,4 +1,5 @@
 load("//build/bazel_mgk_rules:mgk_ddk_ko.bzl", "define_mgk_ddk_ko")
+load("@mgk_info//:kernel_version.bzl", "kernel_version")
 
 package(
     default_visibility = [
@@ -21,6 +22,9 @@ define_mgk_ddk_ko(
         "include/jank_detection_common.h",
         "include/jank_detection_common_core.h",
         "include/jank_detection_utils.h",
+    ],
+    ko_deps = [
+        "//kernel_device_modules-{}/drivers/misc/mediatek/performance/sbe:mtk_sbe".format(kernel_version),
     ],
     includes = ["include"],
     out = "jank_detection_common_utils.ko",
