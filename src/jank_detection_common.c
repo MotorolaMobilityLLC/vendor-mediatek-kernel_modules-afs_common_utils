@@ -25,6 +25,7 @@
 #include <linux/stdarg.h>
 #include <linux/wait.h>
 #include <linux/sched.h>
+#include <linux/jiffies.h>
 
 
 #define MAX_CALLBACKS 100
@@ -67,6 +68,8 @@ static int pool_state = 0;
 static int thread_state = 0;
 static int is_target_device = 0;
 static int is_target_app = 0;
+static int feature_state = 0;
+static int num_exit_worker = 0;
 
 // static int run_small_core = 0;
 static int target_device_only = 0;
@@ -105,13 +108,31 @@ EXPORT_SYMBOL(forcepull_fp);
 
 static struct workqueue_struct *process_exit_wq;
 void process_exit_worker(struct work_struct *work) {
-  if (pool_state == 1) {
-    mutex_lock(&pool_mutex);
-    free_tree_fp();
-    mutex_unlock(&pool_mutex);
-  }
+  if (feature_state == -1) return;
+  unsigned long timeout_ms = jiffies + msecs_to_jiffies(60000);
+  feature_state = -1;
   detect_tgid = -1;
   detect_pid = -1;
+  if (pool_state == 0) {
+    feature_state = 0;
+  } else if (num_exit_worker == 0) {
+    // pool_state == 1 or pool_state == -1
+    num_exit_worker = 1;
+    while (time_before(jiffies, timeout_ms)) {
+      if (pool_state == 1) {
+        if (mutex_trylock(&pool_mutex)) {
+          free_tree_fp();
+          mutex_unlock(&pool_mutex);
+        }
+      }
+      if (pool_state == 0) {
+        feature_state = 0;
+        num_exit_worker = 0;
+        return;
+      }
+      msleep(10);
+    }
+  }
 }
 static DECLARE_WORK(process_exit_work, process_exit_worker);
 
@@ -263,9 +284,8 @@ EXPORT_SYMBOL(get_ux_info);
 static ssize_t jank_detection_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count);
 
 void enable_ux_jank_detection(bool enable, const char *info, int tgid, int pid) {
-  if (is_target_device != 1 && target_device_only == 1) {
-    return;
-  }
+  if (feature_state == -1) return;
+  if (is_target_device != 1 && target_device_only == 1) return;
 
   if(!features){
     if (ux_info) {
@@ -279,12 +299,13 @@ void enable_ux_jank_detection(bool enable, const char *info, int tgid, int pid) 
     fpsgo_systrace_c(0, 0, tgid, "[JD] TGID");
     if (detect_tgid != tgid) {
       pr_info("[JD] change tgid from %d to %d\n", detect_tgid, tgid);
+      feature_state = 0;
       if (detect_tgid != -1) {
         if (pool_state == 1) {
-          mutex_lock(&pool_mutex);
-          free_tree_fp();
-          stop_jank_detection_thread();
-          mutex_unlock(&pool_mutex);
+          if (mutex_trylock(&pool_mutex)) {
+            free_tree_fp();
+            mutex_unlock(&pool_mutex);
+          } else return;
         }
         detect_tgid = -1;
         detect_pid = -1;
@@ -299,14 +320,15 @@ void enable_ux_jank_detection(bool enable, const char *info, int tgid, int pid) 
       pr_info("[JD] enable_ux_jank_detection, enable:%d, tgid:%d",enable, tgid);
 
       if (pool_state == 0) {
-        mutex_lock(&pool_mutex);
-        init_tree_fp(tgid);
-        start_jank_detection_thread();
-        mutex_unlock(&pool_mutex);
+        if (mutex_trylock(&pool_mutex)) {
+          init_tree_fp(tgid);
+          mutex_unlock(&pool_mutex);
+        } else return;
       }
       if (pool_state != 1) return;
       detect_tgid = tgid;
       detect_pid = pid;
+      feature_state = 1;
     }
   } else {
     jank_detection_store(NULL, NULL, "0x02", 0);
@@ -392,9 +414,14 @@ static int update_thread(void *data) {
       continue;
     }
 
-    if (mutex_trylock(&pool_mutex)) {
-      update_tree_fp(ux_capacity_area, frame_length);
-      mutex_unlock(&pool_mutex);
+    if (feature_state == 1) {
+      if (mutex_trylock(&pool_mutex)) {
+        if (mutex_trylock(&thread_mutex)) {
+          update_tree_fp(ux_capacity_area, frame_length);
+          mutex_unlock(&thread_mutex);
+        }
+        mutex_unlock(&pool_mutex);
+      }
     }
     reinit_completion(&info->work_done);
   }
@@ -420,9 +447,14 @@ static int predict_thread(void *data) {
       continue;
     }
 
-    if (mutex_trylock(&pool_mutex)) {
-      predict_tree_fp(ux_perf_index, ux_buffer_count, ux_frame_id);
-      mutex_unlock(&pool_mutex);
+    if (feature_state == 1) {
+      if (mutex_trylock(&pool_mutex)) {
+        if (mutex_trylock(&thread_mutex)) {
+          predict_tree_fp(ux_perf_index, ux_buffer_count, ux_frame_id);
+          mutex_unlock(&thread_mutex);
+        }
+        mutex_unlock(&pool_mutex);
+      }
     }
     reinit_completion(&info->work_done);
   }
@@ -443,7 +475,12 @@ static int forcepull_thread(void *data) {
       continue;
     }
 
-    forcepull_fp();
+    if (feature_state == 1) {
+      if (mutex_trylock(&thread_mutex)) {
+        forcepull_fp();
+        mutex_unlock(&thread_mutex);
+      }
+    }
     reinit_completion(&info->work_done);
   }
   return 0;
@@ -483,10 +520,7 @@ void stop_jank_detection_thread(void) {
 enum hrtimer_restart timer_callback(struct hrtimer *timer) {
   fpsgo_systrace_c(0, 0, predict_signal, "[JD] timer_callback");
   predict_signal = ~predict_signal;
-  if (mutex_trylock(&thread_mutex)) {
-    if (thread_state == 1) complete(&predict_task_info.work_done);
-    mutex_unlock(&thread_mutex);
-  }
+  if (thread_state == 1) complete(&predict_task_info.work_done);
   return HRTIMER_NORESTART;
 }
 
@@ -494,10 +528,7 @@ enum hrtimer_restart timer_forcepull_callback(struct hrtimer *timer) {
   if (start_frame_id != end_frame_id){
     fpsgo_systrace_c(0, 0, forcepull_signal, "[JD] timer_forcepull_callback");
     forcepull_signal = ~forcepull_signal;
-    if (mutex_trylock(&thread_mutex)) {
-      if (thread_state == 1) complete(&forcepull_task_info.work_done);
-      mutex_unlock(&thread_mutex);
-    }
+    if (thread_state == 1) complete(&forcepull_task_info.work_done);
   }
   return HRTIMER_NORESTART;
 }
@@ -537,9 +568,8 @@ static void jank_detection_disable(void) {
 }
 
 void sbe_frame_hint(int frame_start, int perf_index, int capacity_area, int buffer_count, unsigned long long frame_id) {
-  if (detect_tgid == -1) {
-    return;
-  }
+  if (feature_state == -1) return;
+  if (detect_tgid == -1) return;
 
   if (frame_start) {
     ux_perf_index = perf_index;
@@ -552,13 +582,13 @@ void sbe_frame_hint(int frame_start, int perf_index, int capacity_area, int buff
       return;
     }
     start_frame_id = ~start_frame_id;
-    if (mutex_trylock(&thread_mutex)) {
-      if (thread_state == 1) {
+    if (thread_state == 1) {
+      if (mutex_trylock(&thread_mutex)) {
         collect_time_init_fp();
         hrtimer_start(&timer, kt, HRTIMER_MODE_REL);
         hrtimer_start(&timer_forcepull, kt_forcepull, HRTIMER_MODE_REL);
+        mutex_unlock(&thread_mutex);
       }
-      mutex_unlock(&thread_mutex);
     }
   } else {
     ux_capacity_area = capacity_area *100 / 1024;
@@ -570,10 +600,7 @@ void sbe_frame_hint(int frame_start, int perf_index, int capacity_area, int buff
       return;
     }
     end_frame_id = start_frame_id;
-    if (mutex_trylock(&thread_mutex)) {
-      if (thread_state == 1) complete(&updata_task_info.work_done);
-      mutex_unlock(&thread_mutex);
-    }
+    if (thread_state == 1) complete(&updata_task_info.work_done);
   }
 }
 
@@ -657,7 +684,8 @@ static int __init jank_detection_init(void) {
 
   fpsgo2jank_detection_register_callback_fp = register_heavy_callback;
   fpsgo2jank_detection_unregister_callback_fp = unregister_heavy_callback;
-  
+
+  if (feature_state == 0) start_jank_detection_thread();
   hrtimer_init(&timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
   hrtimer_init(&timer_forcepull, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
   timer.function = timer_callback;
